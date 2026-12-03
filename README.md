@@ -18,3 +18,12 @@ Python、FastAPI、SQLAlchemy、MySQL、LangGraph、Chroma、MCP、JWT、SSE、V
 - 使用 LangGraph 组织查询分析和报告决策，按规则规划报告、预警与待复核动作；高风险计划暂停等待本人确认，恢复原检查点后执行同组业务事务；
 - 使用 MCP 封装 MySQL、向量库、历史摘要三个查询工具，通过 stdio 子进程调用；处理工具错误、调用超时与进程清理；
 - 通过 SSE 展示查询阶段与回答片段，将最终执行 SQL、回答摘要和步骤耗时关联到同一运行；接入晒图描述作为评价检索线索，并核验图片来源是否变化。
+
+
+
+**系统首页：**
+<img width="2552" height="1308" alt="系统首页" src="https://github.com/user-attachments/assets/6dd8493a-9568-4202-a636-c22eebd3275b" />
+
+
+**智能助手：**
+<img width="2552" height="1308" alt="对话1" src="https://github.com/user-attachments/assets/bb6c26c1-020e-478d-8a3c-89cab8e2dd24" />
