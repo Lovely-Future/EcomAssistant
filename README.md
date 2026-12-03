@@ -27,3 +27,19 @@ Python、FastAPI、SQLAlchemy、MySQL、LangGraph、Chroma、MCP、JWT、SSE、V
 
 **智能助手：**
 <img width="2552" height="1308" alt="对话1" src="https://github.com/user-attachments/assets/bb6c26c1-020e-478d-8a3c-89cab8e2dd24" />
+<img width="2552" height="1308" alt="对话2" src="https://github.com/user-attachments/assets/cb49185a-acd6-49df-9cb5-96fb963f57f1" />
+<img width="2552" height="1308" alt="对话3" src="https://github.com/user-attachments/assets/ae08316c-eaa6-428d-ba66-a7a9ab62f4da" />
+<img width="2552" height="1308" alt="对话4" src="https://github.com/user-attachments/assets/53c6a6d9-ff3e-4ff4-bfe7-a302a25a9675" />
+<img width="2552" height="1308" alt="对话5" src="https://github.com/user-attachments/assets/69ba84ba-f261-4290-b948-1d6a044169c9" />
+
+
+**运行历史：**
+<img width="2552" height="1308" alt="运行历史" src="https://github.com/user-attachments/assets/0f04e6c0-1e28-49cd-80db-81816497a0e3" />
+
+
+**诊断报告：**
+<img width="2552" height="1308" alt="诊断报告" src="https://github.com/user-attachments/assets/cb9fcc99-224f-40ff-ba6a-b4ae3fb47d26" />
+
+
+**观测看板：**
+<img width="2552" height="1308" alt="观测看板" src="https://github.com/user-attachments/assets/0f8d6161-5c02-4a31-a679-1acd0d0aebe0" />
