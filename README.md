@@ -43,3 +43,19 @@ Python、FastAPI、SQLAlchemy、MySQL、LangGraph、Chroma、MCP、JWT、SSE、V
 
 **观测看板：**
 <img width="2552" height="1308" alt="观测看板" src="https://github.com/user-attachments/assets/0f8d6161-5c02-4a31-a679-1acd0d0aebe0" />
+
+
+**商品数据：**
+<img width="2552" height="1308" alt="商品数据" src="https://github.com/user-attachments/assets/225318d1-76a5-40d6-907a-c64681186f7d" />
+
+
+**订单数据：**
+<img width="2552" height="1308" alt="订单数据" src="https://github.com/user-attachments/assets/f16475e5-11cc-49db-b7d7-21783b622481" />
+
+
+**评价数据：**
+<img width="2552" height="1308" alt="评价数据" src="https://github.com/user-attachments/assets/671c72ee-e2b4-4212-bab9-8d1b0d4fec5a" />
+
+
+**用户管理：**
+<img width="2552" height="1308" alt="用户管理" src="https://github.com/user-attachments/assets/140f7d84-88f1-411d-be62-915fa5ef52ab" />
