@@ -20,6 +20,14 @@ Python、FastAPI、SQLAlchemy、MySQL、LangGraph、Chroma、MCP、JWT、SSE、V
 - 通过 SSE 展示查询阶段与回答片段，将最终执行 SQL、回答摘要和步骤耗时关联到同一运行；接入晒图描述作为评价检索线索，并核验图片来源是否变化。
 
 
+**整体架构：**
+<img width="956" height="559" alt="全景" src="https://github.com/user-attachments/assets/3562be8d-4118-45f4-8db6-be83cb4656cf" />
+
+
+**LangGrap编排图：**
+<img width="949" height="1197" alt="LangGraph图" src="https://github.com/user-attachments/assets/6197cf88-3201-47bd-b70b-f231c2dc35c3" />
+
+
 
 **系统首页：**
 <img width="2552" height="1308" alt="系统首页" src="https://github.com/user-attachments/assets/6dd8493a-9568-4202-a636-c22eebd3275b" />
