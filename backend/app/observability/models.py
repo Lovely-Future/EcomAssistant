@@ -15,6 +15,9 @@ class AgentRun(Base):
     thread_id: Mapped[str] = mapped_column(
         String(64), nullable=False, index=True, comment="LangGraph 会话 ID"
     )
+    conversation_id: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, index=True, comment="数据分析对话会话 ID"
+    )
     question: Mapped[str] = mapped_column(
         String(1000), nullable=False, comment="用户问题"
     )

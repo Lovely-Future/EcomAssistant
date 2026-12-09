@@ -52,7 +52,11 @@ export function chatStream(question, handlers = {}) {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${getToken()}`
         },
-        body: JSON.stringify({ question, history: handlers.history || [] }),
+        body: JSON.stringify({
+          question,
+          conversation_id: handlers.conversationId,
+          history: handlers.history || []
+        }),
         signal: controller.signal
       })
 

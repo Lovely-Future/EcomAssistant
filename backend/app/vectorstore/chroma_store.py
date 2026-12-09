@@ -57,7 +57,7 @@ def _validate_vectors(vectors: list[list[float]], dimension: int) -> None:
 def replace_documents(
     items: list[dict[str, Any]],
     vectors: list[list[float]],
-    batch_size: int = 16,
+    batch_size: int = 10,
 ) -> int:
     # 删除旧集合之前校验输入；文本为空时不清除已有索引。
     if not items or len(items) != len(vectors) or batch_size <= 0:

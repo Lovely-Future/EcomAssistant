@@ -11,7 +11,9 @@ from app.models.review import Review
 from app.models.diagnosis_report import DiagnosisReport
 from app.models.alert_notification import AlertNotification
 from app.observability.models import AgentRun, AgentRunStep, AgentFeedback
+from app.models.chat_conversation import ChatConversation
 from app.database import Base, engine
+from app.database_migrate import apply_lightweight_migrations
 from app.api import api
 from starlette.middleware.cors import CORSMiddleware
 from app.common.exceptions import (
@@ -29,6 +31,7 @@ logging.basicConfig(
 )
 
 Base.metadata.create_all(bind=engine)  # 自动帮我们创数据库表
+apply_lightweight_migrations()
 
 
 @asynccontextmanager

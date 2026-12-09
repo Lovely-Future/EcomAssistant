@@ -31,6 +31,11 @@ class Settings(BaseSettings):
     CHROMA_PERSIST_DIR: str = "data/chroma"
     CHROMA_COLLECTION: str = "ecom_texts"
 
+    # 对话耗时优化：图节点直调服务层，避免每工具启动 MCP 子进程。
+    CHAT_INLINE_TOOLS: bool = True
+    # 证据整理完成后先流式回答，再执行 recent_logs / 动作子图。
+    CHAT_EARLY_ANSWER: bool = True
+
     model_config = SettingsConfigDict(
         env_file=BASE_DIR / ".env", env_file_encoding="utf-8"
     )

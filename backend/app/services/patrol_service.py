@@ -5,10 +5,11 @@ from sqlalchemy import select
 from app.database import SessionLocal
 from app.observability.models import AgentRun
 from app.agent import graph
-from app.services import chat_service, confirmation_service
+from app.services import chat_service, confirmation_service, conversation_service
 
 PATROL_QUESTION = "查询全店所有商品评分不超过2分的评价明细，包含评价编号、商品编号、评分和内容，分析问题并规划处理建议"
 _patrol_lock = Lock()
+PATROL_RUNNING_STATUSES = frozenset({"running"})
 
 
 def _pending_patrol(user_id):
@@ -31,15 +32,36 @@ def _pending_patrol(user_id):
     return None
 
 
+def patrol_in_progress(user_id: int) -> dict:
+    """首页按钮与运行历史对齐：存在进行中的巡检 run 时视为忙碌。"""
+    with SessionLocal() as db:
+        run_id = db.scalar(
+            select(AgentRun.id)
+            .where(
+                AgentRun.user_id == user_id,
+                AgentRun.question == PATROL_QUESTION,
+                AgentRun.status.in_(PATROL_RUNNING_STATUSES),
+            )
+            .order_by(AgentRun.id.desc())
+            .limit(1)
+        )
+    return {"in_progress": run_id is not None, "run_id": run_id}
+
+
 def run_patrol(user_id):
     # 单进程下将检查复用与新建巡检放在同一把锁内，避免连点创建重复待确认计划。
     with _patrol_lock:
         existing = _pending_patrol(user_id)
         if existing:
             return existing
+        with SessionLocal() as db:
+            patrol_conv = conversation_service.get_or_create_patrol_conversation(db, user_id)
+            conversation_id = patrol_conv.id
         answer = ""
         result = {"question": PATROL_QUESTION, "error": None, "reused": False}
-        for frame in chat_service.stream_chat(PATROL_QUESTION, user_id=user_id):
+        for frame in chat_service.stream_chat(
+            PATROL_QUESTION, user_id=user_id, conversation_id=conversation_id
+        ):
             event, data = frame.split("\n", 1)
             payload = json.loads(data.removeprefix("data: ").strip())
             if event == "event: token":
@@ -56,5 +78,15 @@ def run_patrol(user_id):
                 # 回答失败时沿用同一运行的检查点与计划，首页仍能引导确认，不重新规划。
                 result.update({key: payload[key] for key in ("route", "result", "plan", "confirmation")
                                if key in payload})
-        # 完整回答在当前页面展示；历史表仍按既有规则只保留摘要。
-        return {**result, "answer": answer}
+        merged = {**result, "answer": answer}
+        with SessionLocal() as db:
+            conversation_service.sync_patrol_snapshot_after_run(
+                db,
+                conversation_id,
+                user_id,
+                question=PATROL_QUESTION,
+                answer=answer,
+                run_id=merged.get("run_id"),
+                result_payload=merged,
+            )
+        return merged

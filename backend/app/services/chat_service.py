@@ -10,7 +10,9 @@ from openai import APIError
 
 from app.agent import context, graph, smalltalk
 from app.agent.state import AgentState
-from app.services import llm_service, query_router_service, confirmation_service
+from app.config import settings
+from app.services import llm_service, query_router_service, confirmation_service, conversation_service
+from app.common.exceptions import BusinessException
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +83,112 @@ def _answer_pieces(state: AgentState) -> Generator[str, None, None]:
     )
 
 
+def _build_result_payload(
+    final_state: AgentState,
+    run_id: int | None,
+    thread_id: str,
+    user_id: int | None,
+) -> dict[str, Any]:
+    return {
+        "run_id": run_id,
+        "thread_id": thread_id,
+        "recent_logs": final_state.get("recent_logs", []),
+        "route": final_state["route"],
+        "query_failed": final_state.get("query_failed", False),
+        "result": final_state.get("result"),
+        "action_message": (
+            "计划等待确认"
+            if final_state.get("need_human_confirm") and "human_approved" not in final_state
+            else final_state.get("status_message", "")
+        ),
+        "actions_executed": final_state.get("actions_executed", []),
+        "confirmation": confirmation_service.get_pending_confirmation(thread_id, user_id),
+        "plan": {
+            key: final_state.get(key)
+            for key in (
+                "pending_actions",
+                "risk_level",
+                "need_human_confirm",
+                "low_rating_counts",
+                "decide_reason",
+            )
+        },
+    }
+
+
+def _yield_graph_progress(
+    analysis_graph,
+    graph_input,
+    config: dict,
+    final_state: AgentState,
+):
+    """驱动 LangGraph stream，更新 final_state 并产出 status SSE。"""
+    for mode, payload in analysis_graph.stream(
+        graph_input,
+        config=config,
+        stream_mode=["updates", "custom"],
+        version="v1",
+    ):
+        if mode == "custom":
+            yield _sse("status", payload)
+            continue
+        for node_name, delta in payload.items():
+            if node_name == "__interrupt__":
+                continue
+            final_state.update(delta)
+            if node_name == "route_question":
+                route_label = {"sql": "SQL 查询", "semantic": "语义检索"}[delta["route"]]
+                message = f"路由选择：【{route_label}】，原因：{delta['route_reason']}"
+            else:
+                message = delta.get("status_message") or _NODE_MESSAGES.get(node_name, "阶段已完成")
+            progress = {
+                "node": node_name,
+                "role": delta.get("agent_label", ""),
+                "route": delta.get("route"),
+                "message": message,
+            }
+            if node_name == "structured_query" and not delta.get("query_failed"):
+                executed_sql = delta.get("sql")
+                if isinstance(executed_sql, str) and executed_sql.strip():
+                    progress["sql"] = executed_sql
+            yield _sse("status", progress)
+
+
+def _sync_state_from_checkpoint(analysis_graph, config: dict, final_state: AgentState) -> None:
+    snap = analysis_graph.get_state(config)
+    if snap.values:
+        final_state.update(dict(snap.values))
+
+
+def _stream_answer_tokens(final_state: AgentState, thread_id: str, user_id: int | None):
+    """产出回答相关 SSE；失败时 yield error 并结束。"""
+    yield _sse("status", {"message": "正在根据证据生成回答…"})
+    try:
+        for piece in _answer_pieces(final_state):
+            yield _sse("token", {"content": piece})
+    except Exception as exc:
+        logger.exception("回答生成失败")
+        if isinstance(exc, APIError):
+            message = "大模型调用失败，请检查服务地址、模型状态和 API 余额"
+        elif isinstance(exc, ValueError):
+            message = str(exc)
+        else:
+            message = "回答生成失败，请检查后端日志"
+        error_payload: dict[str, Any] = {"message": message, "failed_node": "answering"}
+        pending = confirmation_service.get_pending_confirmation(thread_id, user_id)
+        if pending is not None:
+            partial = _build_result_payload(final_state, final_state.get("run_id"), thread_id, user_id)
+            error_payload.update({key: partial[key] for key in ("route", "result", "plan")})
+            error_payload.update({
+                "confirmation": pending,
+                "action_message": "原计划等待确认，尚未执行",
+                "message": message + "；已有动作计划尚未执行，可继续确认或取消。",
+            })
+        yield _sse("error", error_payload)
+        return
+    yield None
+
+
 def _stream_chat(
     question: str,
     user_id: int | None = None,
@@ -94,6 +202,7 @@ def _stream_chat(
         return
 
     yield _sse("status", {"message": "正在读取商品信息并理解问题…"})
+    entry_started = perf_counter()
     try:
         if product_names is None:
             product_names = query_router_service.load_product_names()
@@ -132,92 +241,88 @@ def _stream_chat(
     if context_note:
         yield _sse("status", {"message": context_note})
 
+    entry_ms = int((perf_counter() - entry_started) * 1000)
+
     # 每轮请求新建输入和收集字典；复用图结构时不复用上一轮查询状态。
     thread_id = thread_id or uuid4().hex
     config = {"configurable": {"thread_id": thread_id}}
-    initial: AgentState = {"question": question, "product_names": product_names,
-                           "user_id": user_id, "run_id": run_id}
+    initial: AgentState = {
+        "question": question,
+        "product_names": product_names,
+        "user_id": user_id,
+        "run_id": run_id,
+    }
     final_state: AgentState = dict(initial)
+    graph_ms = 0
+    tail_graph_ms = 0
+    answer_ms = 0
     try:
         analysis_graph = graph.get_analysis_graph()
         yield _sse(
             "status", {"node": "scheduler_start", "role": "调度", "message": "正在分派问题…"}
         )
-        # 同时接收节点运行中的进度和成功返回的字段，v1 按二元组解包。
-        for mode, payload in analysis_graph.stream(
-            initial, config=config, stream_mode=["updates", "custom"], version="v1"
-        ):
-            # custom 已转成页面进度，continue 接收下一条消息，不按节点更新解包。
-            if mode == "custom":
-                yield _sse("status", payload)
-                continue
+        graph_started = perf_counter()
+        yield from _yield_graph_progress(analysis_graph, initial, config, final_state)
+        graph_ms = int((perf_counter() - graph_started) * 1000)
 
-            # 此处处理 updates：外层键是节点名，delta 是该节点返回的字段字典。
-            for node_name, delta in payload.items():
-                # 中断是控制消息，不是节点返回的字典，不能update到状态。
-                if node_name == "__interrupt__":
-                    continue
-                final_state.update(delta)
-                # 路由完成后，展示实际选择和原因；其余节点展示完成信息。
-                if node_name == "route_question":
-                    route_label = {"sql": "SQL 查询", "semantic": "语义检索"}[
-                        delta["route"]
-                    ]
-                    message = f"路由选择：【{route_label}】，原因：{delta['route_reason']}"
-                else:
-                    # 查询和结果节点已成功返回，此时才发送对应的完成消息。
-                    message = delta.get("status_message") or _NODE_MESSAGES.get(node_name, "阶段已完成")
-                progress = {"node": node_name, "role": delta.get("agent_label", ""),
-                            "route": delta.get("route"), "message": message}
-                # 查询节点返回后才展示SQL；修复成功时取最终执行语句，不展示失败草稿。
-                if node_name == "structured_query" and not delta.get("query_failed"):
-                    executed_sql = delta.get("sql")
-                    if isinstance(executed_sql, str) and executed_sql.strip():
-                        progress["sql"] = executed_sql
-                yield _sse("status", progress)
+        early_answer = settings.CHAT_EARLY_ANSWER
 
-        # 先序列化结果，避免表格数据无效时已经发送成功文本。
-        result_payload = {
-            "run_id": run_id, "thread_id": thread_id,
-            "recent_logs": final_state.get("recent_logs", []),
-            "route": final_state["route"], "query_failed": final_state.get("query_failed", False),
-            "result": final_state["result"],
-            # 高风险尚未提交选择时显示等待确认，避免沿用调度交接消息。
-            "action_message": "计划等待确认" if final_state.get("need_human_confirm") and "human_approved" not in final_state else final_state.get("status_message", ""),
-            "actions_executed": final_state.get("actions_executed", []),
-            "confirmation": confirmation_service.get_pending_confirmation(thread_id, user_id),
-            "plan": {key: final_state[key] for key in (
-                "pending_actions", "risk_level", "need_human_confirm",
-                "low_rating_counts", "decide_reason",
-            )},
-        }
-        done_event = _sse("done", result_payload)
-        yield _sse("status", {"message": "正在根据证据生成回答…"})
-        # 增量转为 token 事件，前端按顺序追加，不等待完整回答。
-        try:
-            for piece in _answer_pieces(final_state):
-                yield _sse("token", {"content": piece})
-        except Exception as exc:
-            # 回答失败不撤销已规划的动作；重新核对本人检查点，不能重跑查询或决策。
-            logger.exception("回答生成失败")
-            if isinstance(exc, APIError):
-                message = "大模型调用失败，请检查服务地址、模型状态和 API 余额"
-            elif isinstance(exc, ValueError):
-                message = str(exc)
-            else:
-                message = "回答生成失败，请检查后端日志"
-            error_payload = {"message": message, "failed_node": "answering"}
-            pending = confirmation_service.get_pending_confirmation(thread_id, user_id)
-            if pending is not None:
-                error_payload.update({key: result_payload[key] for key in ("route", "result", "plan")})
-                error_payload.update({
-                    "confirmation": pending,
-                    "action_message": "原计划等待确认，尚未执行",
-                    "message": message + "；已有动作计划尚未执行，可继续确认或取消。",
-                })
-            # error仍是本轮唯一终止事件；部分回答不能因计划可恢复而标成成功。
-            yield _sse("error", error_payload)
+        if early_answer:
+            answer_started = perf_counter()
+            for frame in _stream_answer_tokens(final_state, thread_id, user_id):
+                if frame is None:
+                    answer_ms = int((perf_counter() - answer_started) * 1000)
+                    break
+                yield frame
+                if frame.startswith("event: error"):
+                    answer_ms = int((perf_counter() - answer_started) * 1000)
+                    logger.info(
+                        "chat_timing run_id=%s entry_ms=%s graph_ms=%s tail_graph_ms=%s "
+                        "answer_ms=%s early_answer=%s inline_tools=%s",
+                        run_id, entry_ms, graph_ms, tail_graph_ms, answer_ms,
+                        early_answer, settings.CHAT_INLINE_TOOLS,
+                    )
+                    return
+
+            tail_started = perf_counter()
+            yield from _yield_graph_progress(analysis_graph, None, config, final_state)
+            tail_graph_ms = int((perf_counter() - tail_started) * 1000)
+            _sync_state_from_checkpoint(analysis_graph, config, final_state)
+
+            result_payload = _build_result_payload(final_state, run_id, thread_id, user_id)
+            logger.info(
+                "chat_timing run_id=%s entry_ms=%s graph_ms=%s tail_graph_ms=%s "
+                "answer_ms=%s early_answer=%s inline_tools=%s",
+                run_id, entry_ms, graph_ms, tail_graph_ms, answer_ms,
+                early_answer, settings.CHAT_INLINE_TOOLS,
+            )
+            yield _sse("done", result_payload)
             return
+
+        result_payload = _build_result_payload(final_state, run_id, thread_id, user_id)
+        done_event = _sse("done", result_payload)
+        answer_started = perf_counter()
+        for frame in _stream_answer_tokens(final_state, thread_id, user_id):
+            if frame is None:
+                answer_ms = int((perf_counter() - answer_started) * 1000)
+                break
+            yield frame
+            if frame.startswith("event: error"):
+                answer_ms = int((perf_counter() - answer_started) * 1000)
+                logger.info(
+                    "chat_timing run_id=%s entry_ms=%s graph_ms=%s tail_graph_ms=%s "
+                    "answer_ms=%s early_answer=%s inline_tools=%s",
+                    run_id, entry_ms, graph_ms, tail_graph_ms, answer_ms,
+                    early_answer, settings.CHAT_INLINE_TOOLS,
+                )
+                return
+        logger.info(
+            "chat_timing run_id=%s entry_ms=%s graph_ms=%s tail_graph_ms=%s "
+            "answer_ms=%s early_answer=%s inline_tools=%s",
+            run_id, entry_ms, graph_ms, tail_graph_ms, answer_ms,
+            early_answer, settings.CHAT_INLINE_TOOLS,
+        )
+        yield done_event
     except ValueError as exc:
         # ValueError 的消息作为 error 事件发送，随后返回，阻止继续发送 done。
         logger.exception("查询或回答失败")
@@ -234,16 +339,21 @@ def _stream_chat(
         yield _sse("error", {"message": "查询或回答失败，请检查后端日志"})
         return
 
-    # 只有回答完整结束才发送完成事件，部分文本不能被标记为完整结果。
-    yield done_event
 
-
-def stream_chat(question, user_id=None, history=None):
+def stream_chat(question, user_id=None, history=None, conversation_id: str | None = None):
     # 在创建运行、图检查点或调用任何模型之前处理入口引导。
     if not question.strip():
         yield _sse("error", {"message": "对话内容不能为空"})
         return
+    if not conversation_id or user_id is None:
+        yield _sse("error", {"message": "缺少会话或用户信息"})
+        return
     try:
+        try:
+            history = conversation_service.history_from_snapshot(conversation_id, user_id)
+        except BusinessException as exc:
+            yield _sse("error", {"message": exc.message})
+            return
         product_names = query_router_service.load_product_names()
         blocked = smalltalk.classify_input(question, product_names)
         if blocked == "vague":
@@ -269,11 +379,13 @@ def stream_chat(question, user_id=None, history=None):
     thread_id = uuid4().hex
     started = perf_counter()
     try:
-        run_id = obs_service.create_run(thread_id, question, user_id)
+        run_id = obs_service.create_run(thread_id, question, user_id, conversation_id=conversation_id)
     except Exception:
         logger.exception("创建运行记录失败")
         yield _sse("error", {"message": "无法保存运行记录，请检查数据库"})
         return
+    # 尽早下发 run_id，便于客户端中断后与 agent_runs 对齐
+    yield _sse("status", {"node": "run_meta", "message": "", "run_id": run_id, "thread_id": thread_id})
     terminal = False
     answer = ""
     route = None

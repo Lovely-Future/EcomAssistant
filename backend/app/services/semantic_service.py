@@ -9,7 +9,7 @@ from app.database import QuerySessionLocal, query_engine
 from app.services import embedding_service, relevance_service
 from app.vectorstore import chroma_store
 
-BATCH_SIZE = 16  # 每次向量请求和集合写入最多处理 16 条完整文本。
+BATCH_SIZE = 10  # text-embedding-v4 单次 embedding 上限为 10 条；Chroma upsert 沿用同一批大小。
 TOP_K = 5
 
 def rebuild_index() -> int:

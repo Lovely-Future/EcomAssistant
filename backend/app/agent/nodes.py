@@ -12,6 +12,7 @@ from langgraph.types import interrupt
 from sqlglot import exp, parse_one
 
 from app.agent.state import AgentState
+from app.config import settings
 from app.database import SessionLocal
 from app.mcp_client import client as mcp_client
 from app.services import (
@@ -19,6 +20,7 @@ from app.services import (
     action_service,
     nl2sql_service,
     query_router_service,
+    run_log_service,
     semantic_service,
 )
 
@@ -100,16 +102,37 @@ def _review_fields(sql: str) -> dict[str, str]:
     return fields if len(fields) == 4 else {}
 
 
+def _run_mysql_query(sql_question: str) -> tuple[str, list[dict], bool]:
+    if settings.CHAT_INLINE_TOOLS:
+        return nl2sql_service.query_by_question(sql_question)
+    return mcp_client.query_mysql(sql_question)
+
+
+def _run_semantic_query(question: str, kind: str, product_ids: list[int] | None) -> list[dict]:
+    if settings.CHAT_INLINE_TOOLS:
+        if product_ids == []:
+            return []
+        return semantic_service.search_records(question, kind, product_ids=product_ids)
+    return mcp_client.query_chroma(question, kind, product_ids=product_ids)
+
+
+def _load_recent_logs(user_id: int, exclude_run_id: int | None) -> list[dict]:
+    if settings.CHAT_INLINE_TOOLS:
+        return run_log_service.query_recent_runs(user_id, exclude_run_id=exclude_run_id)
+    return mcp_client.query_logs(user_id)
+
+
 # 保存执行后的 SQL、原始结果和截断标记；两次执行均失败时设置 query_failed。
 def node_structured_query(state: AgentState) -> dict[str, Any]:
-    _progress("structured_query", "正在通过 MCP 生成、校验并执行 SQL…")
+    tool_hint = "服务层" if settings.CHAT_INLINE_TOOLS else "MCP"
+    _progress("structured_query", f"正在通过 {tool_hint} 生成、校验并执行 SQL…")
     aggregate_intent = bool(AGGREGATE_PATTERN.search(state["question"]))
     try:
         # 仅向SQL工具传入补全规格的问句；状态和运行记录继续保留原问题。
         sql_question = query_router_service.expand_product_aliases(
             state["question"], state["product_names"]
         )
-        sql, rows, truncated = mcp_client.query_mysql(sql_question)
+        sql, rows, truncated = _run_mysql_query(sql_question)
     except nl2sql_service.QueryExecutionError:
         # 两次 SQL 执行均失败时返回失败状态；配置、校验和模型调用异常继续向外抛出。
         logger.exception("SQL 修复后仍失败")
@@ -161,17 +184,17 @@ def node_deepen_semantic(state: AgentState) -> dict[str, Any]:
     # 没有明确商品范围就跳过，不能将空列表改成 None 后查询全库。
     if not targets:
         return {"semantic_rows": []}
-    _progress("deepen_semantic", "正在通过 MCP 检索相关商品的补充评价…")
-    rows = mcp_client.query_chroma(
-        state["question"], "review", product_ids=targets
-    )
+    tool_hint = "服务层" if settings.CHAT_INLINE_TOOLS else "MCP"
+    _progress("deepen_semantic", f"正在通过 {tool_hint} 检索相关商品的补充评价…")
+    rows = _run_semantic_query(state["question"], "review", product_ids=targets)
     return {"semantic_rows": rows}
 
 
 # 直接语义分支按 kind 检索商品或评价，不经过 SQL 补充判断。
 def node_semantic_query(state: AgentState) -> dict[str, Any]:
-    _progress("semantic_query", "正在通过 MCP 进行语义检索并回查原文…")
-    rows = mcp_client.query_chroma(state["question"], state["kind"])
+    tool_hint = "服务层" if settings.CHAT_INLINE_TOOLS else "MCP"
+    _progress("semantic_query", f"正在通过 {tool_hint} 进行语义检索并回查原文…")
+    rows = _run_semantic_query(state["question"], state["kind"], product_ids=None)
     return {
         "sql": "", "structured_rows": [], "semantic_rows": rows,
         "truncated": False, "query_failed": False, "review_fields": {},
@@ -285,7 +308,7 @@ def node_execute_actions(state: AgentState) -> dict[str, Any]:
 
 def node_recent_logs(state: AgentState) -> dict[str, Any]:
     # 用户编号来自API认证后写入的状态，不从问题文本中提取。
-    rows = mcp_client.query_logs(state["user_id"])
+    rows = _load_recent_logs(state["user_id"], state.get("run_id"))
     # 最近摘要可能包含正在执行的本轮，排除后只保留此前运行。
     rows = [row for row in rows if row["run_id"] != state.get("run_id")]
     _progress("recent_logs", f"已读取本人历史运行摘要{len(rows)}条")

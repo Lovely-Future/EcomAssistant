@@ -3,11 +3,12 @@ from time import perf_counter
 from langgraph.errors import GraphInterrupt
 from app.observability import service as obs_service
 
-from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
 
 from app.agent import nodes, analysis_agent, decision_agent, scheduler
+from app.agent.checkpointer import get_checkpointer
 from app.agent.state import AgentState
+from app.config import settings
 
 
 def record_node(name, func):
@@ -81,8 +82,9 @@ def build_analysis_graph():
     builder.add_edge("decide_actions", "confirm_gate")
     builder.add_edge("confirm_gate", "execute_actions")
     builder.add_edge("execute_actions", END)
-    # 编译得到可执行图，供对话服务通过 stream() 驱动节点并读取更新。
-    return builder.compile(checkpointer=InMemorySaver())
+    # 提前回答：在证据整理后中断，由对话服务先 stream_text 再继续动作子图。
+    interrupt_after = ["prepare_result"] if settings.CHAT_EARLY_ANSWER else []
+    return builder.compile(checkpointer=get_checkpointer(), interrupt_after=interrupt_after)
 
 
 @lru_cache(maxsize=1)

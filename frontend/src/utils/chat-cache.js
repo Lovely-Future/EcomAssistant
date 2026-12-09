@@ -1,24 +1,30 @@
-// 仅保存当前标签页的对话；账号隔离，退出登录清除，不保存令牌或请求对象。
-const PREFIX = 'ecom-chat:v1:'
-// 最多保留最近20轮；按JS字符串的UTF-16长度估算占用，超过约2MB先淘汰旧轮次。
+// 多会话 v2：L1 sessionStorage，按用户与会话隔离
+const PREFIX_V1 = 'ecom-chat:v1:'
+const PREFIX_V2 = 'ecom-chat:v2:'
 const MAX_ROUNDS = 20
 const MAX_BYTES = 2_000_000
-// 每次保存刷新有效期；读取时丢弃超过24小时未更新的快照。
 const TTL = 24 * 60 * 60 * 1000
-const keyFor = owner => Number.isSafeInteger(owner) && owner > 0 ? PREFIX + owner : null
+
+const keyV1 = owner => Number.isSafeInteger(owner) && owner > 0 ? `${PREFIX_V1}${owner}` : null
+const keyIndex = owner => (keyV1(owner) ? `${PREFIX_V2}${owner}:index` : null)
+const keySession = (owner, conversationId) =>
+  keyV1(owner) && typeof conversationId === 'string' ? `${PREFIX_V2}${owner}:${conversationId}` : null
 
 export function clearChatCaches(storage) {
   try {
-    storage ??= globalThis.sessionStorage
+    storage ??= globalStorage()
     for (let i = storage.length - 1; i >= 0; i--) {
-      const key = storage.key(i)
-      if (key?.startsWith(PREFIX)) storage.removeItem(key)
+      const k = storage.key(i)
+      if (k?.startsWith(PREFIX_V1) || k?.startsWith(PREFIX_V2)) storage.removeItem(k)
     }
-  } catch { /* 浏览器禁止存储时仍允许正常登录和对话。 */ }
+  } catch { /* 存储不可用时跳过 */ }
+}
+
+function globalStorage() {
+  return globalThis.sessionStorage
 }
 
 function validRound(r) {
-  // 校验模板必需的字段结构，丢弃无法安全显示的缓存轮次。
   return r && Number.isSafeInteger(r.id) && r.id > 0 &&
     typeof r.question === 'string' && typeof r.answer === 'string' &&
     Array.isArray(r.steps) && r.steps.every(s => s && typeof s.text === 'string') &&
@@ -26,52 +32,192 @@ function validRound(r) {
     (!r.result || (Array.isArray(r.result.rows) && Array.isArray(r.result.columns)))
 }
 
-export function readChatCache(owner, storage, now = Date.now()) {
-  const empty = { messages: [], draft: '' }, key = keyFor(owner)
+export function normalizeRounds(messages) {
+  return messages.filter(validRound).map(r => {
+    const rawDone = Boolean(r.done)
+    const stopped = Boolean(r.stopped || !rawDone)
+    const done = rawDone || stopped
+    return {
+    ...r,
+    stopped,
+    completed: Boolean(rawDone && r.completed && !stopped),
+    done,
+    confirming: false,
+    feedbackSaving: false,
+    feedbackTarget: null,
+    restoring: Number.isSafeInteger(r.runId) && r.runId > 0,
+    elapsed: Number.isFinite(r.elapsed) && r.elapsed >= 0 ? r.elapsed : 0,
+    feedbackError: '',
+    // L1 不直接恢复待确认对象，由页面根据 cacheHadConfirmation 向后端核对
+    confirmation: null,
+    cacheHadConfirmation: Boolean(r.confirmation || r.cacheHadConfirmation),
+    followProcess: r.followProcess !== false,
+    requestHistory: Array.isArray(r.requestHistory) ? r.requestHistory.filter(t =>
+      t && ['user', 'assistant'].includes(t.role) && typeof t.content === 'string').slice(-6) : []
+  }})
+}
+
+export function readSessionIndex(owner, storage, now = Date.now()) {
+  const empty = { activeConversationId: '', conversationIds: [] }
+  const key = keyIndex(owner)
   if (!key) return empty
   try {
-    // 读取sessionStorage属性本身也可能被浏览器拒绝，因此放在异常保护内。
-    storage ??= globalThis.sessionStorage
+    storage ??= globalStorage()
     const raw = storage.getItem(key)
     if (!raw) return empty
-    if (raw.length * 2 > MAX_BYTES) throw new Error('cache too large')
     const data = JSON.parse(raw)
-    if (data.version !== 1 || data.owner !== owner || !Number.isFinite(data.expiresAt) || data.expiresAt <= now ||
-        !Array.isArray(data.messages) || typeof data.draft !== 'string') throw new Error('invalid cache')
-    const messages = data.messages.slice(-MAX_ROUNDS).filter(validRound).map(r => ({
-      ...r,
-      // 刷新或离页已经断开旧流；不把缓存中的加载态当成仍有请求在执行。
-      stopped: Boolean(r.stopped || !r.done), completed: Boolean(r.done && r.completed && !r.stopped),
-      done: true, confirming: false, feedbackSaving: false, feedbackTarget: null,
-      restoring: Number.isSafeInteger(r.runId) && r.runId > 0,
-      elapsed: Number.isFinite(r.elapsed) && r.elapsed >= 0 ? r.elapsed : 0,
-      feedbackError: '', confirmation: null, cacheHadConfirmation: Boolean(r.confirmation || r.cacheHadConfirmation),
-      followProcess: true,
-      requestHistory: Array.isArray(r.requestHistory) ? r.requestHistory.filter(t =>
-        t && ['user', 'assistant'].includes(t.role) && typeof t.content === 'string').slice(-6) : []
-    }))
-    return { messages, draft: data.draft.slice(0, 1000) }
+    if (data.version !== 2 || data.owner !== owner || !Number.isFinite(data.expiresAt) || data.expiresAt <= now) {
+      storage.removeItem(key)
+      return empty
+    }
+    return {
+      activeConversationId: typeof data.activeConversationId === 'string' ? data.activeConversationId : '',
+      conversationIds: Array.isArray(data.conversationIds) ? data.conversationIds.filter(id => typeof id === 'string') : []
+    }
   } catch {
-    try { storage.removeItem(key) } catch { /* 存储被禁用时降级为当前页面内存。 */ }
+    try { storage.removeItem(key) } catch { /* ignore */ }
     return empty
   }
 }
 
-export function writeChatCache(owner, messages, draft, storage, now = Date.now()) {
-  const key = keyFor(owner)
+export function writeSessionIndex(owner, activeConversationId, conversationIds, storage, now = Date.now()) {
+  const key = keyIndex(owner)
   if (!key) return false
   try {
-    storage ??= globalThis.sessionStorage
-    if (!messages.length && !draft) { storage.removeItem(key); return true }
-    const rounds = messages.slice(-MAX_ROUNDS)
+    storage ??= globalStorage()
+    const ids = [...new Set(conversationIds.filter(id => typeof id === 'string'))]
+    const raw = JSON.stringify({
+      version: 2,
+      owner,
+      expiresAt: now + TTL,
+      activeConversationId: activeConversationId || '',
+      conversationIds: ids
+    })
+    storage.setItem(key, raw)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function readSessionSnapshot(owner, conversationId, storage, now = Date.now()) {
+  const empty = { messages: [], draft: '' }
+  const key = keySession(owner, conversationId)
+  if (!key) return empty
+  try {
+    storage ??= globalStorage()
+    const raw = storage.getItem(key)
+    if (!raw) return empty
+    if (raw.length * 2 > MAX_BYTES) throw new Error('too large')
+    const data = JSON.parse(raw)
+    if (data.version !== 2 || data.owner !== owner || data.conversationId !== conversationId ||
+        !Number.isFinite(data.expiresAt) || data.expiresAt <= now ||
+        !Array.isArray(data.messages) || typeof data.draft !== 'string') {
+      throw new Error('invalid')
+    }
+    return {
+      messages: normalizeRounds(data.messages.slice(-MAX_ROUNDS)),
+      draft: data.draft.slice(0, 1000)
+    }
+  } catch {
+    try { storage.removeItem(key) } catch { /* ignore */ }
+    return empty
+  }
+}
+
+export function buildSnapshotPayload(owner, conversationId, messages, draft, now = Date.now(), source) {
+  const rounds = messages.slice(-MAX_ROUNDS)
+  const payload = {
+    version: 2,
+    owner,
+    conversationId,
+    expiresAt: now + TTL,
+    draft: (draft || '').slice(0, 1000),
+    messages: rounds
+  }
+  if (source) payload.source = source
+  return payload
+}
+
+export function writeSessionSnapshot(owner, conversationId, messages, draft, storage, now = Date.now()) {
+  const key = keySession(owner, conversationId)
+  if (!key) return false
+  try {
+    storage ??= globalStorage()
+    const trimmedDraft = (draft || '').slice(0, 1000)
+    let rounds = messages.slice(-MAX_ROUNDS)
+    if (!rounds.length && !trimmedDraft) {
+      storage.removeItem(key)
+      return true
+    }
     let raw
-    // 大表格优先淘汰旧轮次；不截断当前回答或伪造完整结果。
     do {
-      raw = JSON.stringify({ version: 1, owner, expiresAt: now + TTL, messages: rounds, draft: draft.slice(0, 1000) })
-      if (raw.length * 2 <= MAX_BYTES) { storage.setItem(key, raw); return true }
+      raw = JSON.stringify(buildSnapshotPayload(owner, conversationId, rounds, trimmedDraft, now))
+      if (raw.length * 2 <= MAX_BYTES) {
+        storage.setItem(key, raw)
+        return true
+      }
       rounds.shift()
     } while (rounds.length)
     storage.removeItem(key)
     return false
-  } catch { return false }
+  } catch {
+    return false
+  }
+}
+
+export function removeSessionSnapshot(owner, conversationId, storage) {
+  const key = keySession(owner, conversationId)
+  if (!key) return
+  try {
+    storage ??= globalStorage()
+    storage.removeItem(key)
+  } catch { /* ignore */ }
+}
+
+/** v1 迁移读取 */
+export function readLegacyV1Cache(owner, storage, now = Date.now()) {
+  const key = keyV1(owner)
+  if (!key) return null
+  try {
+    storage ??= globalStorage()
+    const raw = storage.getItem(key)
+    if (!raw) return null
+    const data = JSON.parse(raw)
+    if (data.version !== 1 || data.owner !== owner) return null
+    if (!Number.isFinite(data.expiresAt) || data.expiresAt <= now) return null
+    return {
+      messages: normalizeRounds((data.messages || []).slice(-MAX_ROUNDS)),
+      draft: typeof data.draft === 'string' ? data.draft.slice(0, 1000) : ''
+    }
+  } catch {
+    return null
+  }
+}
+
+export function removeLegacyV1(owner, storage) {
+  const key = keyV1(owner)
+  if (!key) return
+  try {
+    storage ??= globalStorage()
+    storage.removeItem(key)
+  } catch { /* ignore */ }
+}
+
+/** 兼容旧调用（仅用于过渡期外部引用） */
+export function readChatCache(owner, storage, now) {
+  const legacy = readLegacyV1Cache(owner, storage, now)
+  if (legacy) return legacy
+  const idx = readSessionIndex(owner, storage, now)
+  if (idx.activeConversationId) {
+    return readSessionSnapshot(owner, idx.activeConversationId, storage, now)
+  }
+  return { messages: [], draft: '' }
+}
+
+export function writeChatCache(owner, messages, draft, storage, now) {
+  const idx = readSessionIndex(owner, storage, now)
+  const cid = idx.activeConversationId
+  if (!cid) return false
+  return writeSessionSnapshot(owner, cid, messages, draft, storage, now)
 }

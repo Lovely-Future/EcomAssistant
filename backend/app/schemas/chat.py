@@ -10,8 +10,9 @@ class ChatTurn(BaseModel):
 
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=1000, description="用户问题")
+    conversation_id: str = Field(pattern="^[0-9a-f]{32}$", description="会话 ID")
     history: list[ChatTurn] = Field(
-        default_factory=list, max_length=10, description="最近对话"
+        default_factory=list, max_length=10, description="最近对话（服务端以快照为准）"
     )
 
 

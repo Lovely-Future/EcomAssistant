@@ -10,6 +10,7 @@ cryptography==50.0.1
 openai==2.48.0
 sqlglot==30.21.0
 langgraph==1.2.12
+langgraph-checkpoint-sqlite==3.1.3
 langchain-core==1.6.5
 chromadb==1.5.9
 mcp==1.30.0

@@ -36,6 +36,12 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
             model=settings.EMBEDDING_MODEL, input=texts, encoding_format="float"
         )  # 要求返回浮点数列表
 
+    # 部分兼容网关会在业务失败时仍返回 HTTP 200，但 data 为空并在 error 中带原因。
+    if response.data is None:
+        error = response.error if isinstance(response.error, dict) else {}
+        message = error.get("message") or "向量服务未返回 embedding 数据"
+        raise ValueError(f"向量请求失败：{message}")
+
     # 按响应标注的输入位置恢复顺序，不依赖 data 列表的排列顺序。
     items = sorted(response.data, key=lambda item: item.index)
     # 位置必须完整且不重复；漏回、多回或重复位置都不能继续绑定文档。

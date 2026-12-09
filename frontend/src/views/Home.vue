@@ -81,7 +81,7 @@
   </div>
 </template>
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { MagicStick, Refresh } from '@element-plus/icons-vue'
@@ -98,7 +98,11 @@ const { unread: alertUnread, error: alertSummaryError, refresh: refreshAlertUnre
 const router = useRouter()
 const { userInfo } = useUser()
 const stats = ref(null), loading = ref(false), error = ref(''), updatedAt = ref('')
-const patrol = ref(null), patrolling = ref(false)
+const patrol = ref(null)
+const patrolHttpActive = ref(false)
+const patrolServerBusy = ref(false)
+const patrolling = computed(() => patrolHttpActive.value || patrolServerBusy.value)
+let patrolPollTimer = null
 
 function formatMoney(value) {
   return `¥${Number(value || 0).toLocaleString('zh-CN', {
@@ -141,9 +145,38 @@ async function load() {
   } catch (err) { error.value = err.message || '读取失败' }
   finally { loading.value = false }
 }
+function stopPatrolPoll() {
+  if (patrolPollTimer) {
+    clearInterval(patrolPollTimer)
+    patrolPollTimer = null
+  }
+}
+
+function startPatrolPoll() {
+  if (patrolPollTimer) return
+  patrolPollTimer = setInterval(() => {
+    refreshPatrolBusy().then(busy => {
+      if (!busy) stopPatrolPoll()
+    })
+  }, 2000)
+}
+
+async function refreshPatrolBusy() {
+  try {
+    const res = await request.get('/api/patrol/status')
+    if (res.code === 200) {
+      patrolServerBusy.value = Boolean(res.data?.in_progress)
+    }
+  } catch {
+    /* 状态查询失败时不强行解锁，避免连点重复巡检 */
+  }
+  return patrolServerBusy.value
+}
+
 async function runPatrol() {
   if (patrolling.value || loading.value) return
-  patrolling.value = true
+  patrolHttpActive.value = true
+  startPatrolPoll()
   try {
     // 巡检包含模型与多工具调用，保留独立的180秒超时。
     const res = await request.post('/api/patrol/run', {}, { timeout: 180000 })
@@ -151,13 +184,23 @@ async function runPatrol() {
     patrol.value = res.data
     await load()
   } catch (err) { ElMessage.error(err.message || '巡检失败') }
-  finally { patrolling.value = false }
+  finally {
+    patrolHttpActive.value = false
+    await refreshPatrolBusy()
+    if (!patrolling.value) stopPatrolPoll()
+  }
 }
 function openRun() {
   // 按返回的运行编号定位原计划，详情接口继续校验当前用户归属。
   router.push({ path: '/manager/history', query: { run_id: patrol.value.run_id } })
 }
-onMounted(load)
+onMounted(async () => {
+  await load()
+  await refreshPatrolBusy()
+  if (patrolling.value) startPatrolPoll()
+})
+
+onUnmounted(stopPatrolPoll)
 </script>
 <style scoped>
 .dashboard {

@@ -1,6 +1,17 @@
 <template>
   <div class="page-container chat-page">
-    <!-- 对话区 -->
+    <div v-if="!ready" class="chat-loading">正在加载会话…</div>
+    <div v-else class="chat-layout">
+    <ChatSessionSidebar
+      :items="conversationList"
+      :active-id="activeConversationId"
+      :sending-map="sendingMap"
+      :sync-failed-map="syncFailedMap"
+      @select="handleSelectConversation"
+      @new="ms.createNewConversation"
+      @remove="ms.removeConversation"
+    />
+    <div class="chat-pane">
     <div class="content-card chat-main">
       <div ref="scrollRef" class="chat-scroll" @scroll="handleMessagesScroll">
         <div ref="contentRef" class="chat-content">
@@ -73,9 +84,9 @@
           <div v-if="m.plan" class="content-card action-plan" :class="{ 'action-plan--pending': m.confirmation }">
             <h4>动作计划 · {{ m.plan.risk_level === 'high' ? '高风险' : '低风险' }}</h4>
             <p>{{ m.plan.decide_reason }}</p>
-            <p v-if="!m.plan.pending_actions.length">没有待执行动作</p>
+            <p v-if="!planActions(m.plan).length">没有待执行动作</p>
             <ul v-else>
-              <li v-for="(action, index) in m.plan.pending_actions" :key="index">
+              <li v-for="(action, index) in planActions(m.plan)" :key="index">
                 {{ action.title }} · {{ action.product_id ? `商品 ${action.product_id}` : '本次分析' }}
                 <!-- 标签只转换显示文字，不修改动作参数中的预警等级。 -->
                 <el-tag
@@ -97,7 +108,15 @@
           </div>
 
           <el-alert
-            v-if="m.error"
+            v-if="m.runStatus === 'interrupted'"
+            class="turn__alert"
+            type="warning"
+            :closable="false"
+            show-icon
+            :title="RUN_INTERRUPT_HINT"
+          />
+          <el-alert
+            v-else-if="m.error"
             class="turn__alert"
             type="error"
             :closable="false"
@@ -105,11 +124,11 @@
             :title="m.error"
           />
 
-          <p v-if="m.stopped" class="turn__state" role="status">已停止接收本轮回答</p>
-          <el-tooltip v-if="m.error && !m.answerFailedWithPlan" content="重新提问" placement="top">
+          <p v-if="m.stopped && m.runStatus !== 'interrupted'" class="turn__state" role="status">已停止接收本轮回答</p>
+          <el-tooltip v-if="shouldOfferRetry(m)" content="重新提问" placement="top">
             <el-button text class="turn__retry" type="primary" :icon="RefreshRight" aria-label="重新提问" :disabled="sending" @click="retryRound(m)" />
           </el-tooltip>
-          <p v-if="m.id === activeId && sending && !m.answer" class="chat-typing">正在思考…</p>
+          <p v-if="m.id === activeRoundId && sending && !m.answer && !m.error" class="chat-typing">正在思考…</p>
         </div>
         </div>
       </div>
@@ -134,7 +153,7 @@
         <span class="chat-tip">Enter 发送 · Shift + Enter 换行</span>
         <div class="toolbar-spacer" />
         <div class="chat-buttons">
-          <el-button :disabled="sending" @click="startNewConversation">新对话</el-button>
+          <el-button :disabled="sending" @click="ms.createNewConversation">新对话</el-button>
           <el-button :disabled="sending || !question.trim()" @click="clearInput">清空</el-button>
           <el-button v-if="sending" type="primary" @click="stopGeneration">停止生成</el-button>
           <el-button v-else
@@ -147,6 +166,8 @@
         </div>
       </div>
     </div>
+    </div>
+    </div>
   </div>
 </template>
 
@@ -158,10 +179,17 @@ import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { chatStream, confirmActions } from '@/api/chat'
 import QueryResult from '@/components/QueryResult.vue'
-import { submitFeedback, getRun } from '@/api/observability'
+import ChatSessionSidebar from '@/components/ChatSessionSidebar.vue'
+import { submitFeedback } from '@/api/observability'
 import { getUserInfo, getToken } from '@/utils/auth'
-import { readChatCache, writeChatCache, clearChatCaches } from '@/utils/chat-cache'
-import { nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { useMultiSession } from '@/composables/useMultiSession'
+import {
+  RUN_INTERRUPT_HINT,
+  reconcileConversationRounds,
+  shouldOfferRetry,
+  validRunId
+} from '@/composables/useRunReconcile'
+import { nextTick, onMounted, onUnmounted, reactive, ref, watch, computed } from 'vue'
 
 // 每次用累计正文重新解析，让跨 token 的加粗、列表和表格在补全后正确显示。
 function renderMarkdown(text) {
@@ -216,13 +244,28 @@ function parseStepText(message, payload = {}) {
   }
 }
 
-// 一轮消息独立保存正文、计划和重试上下文，旧请求不能更新新轮次。
-const cacheOwner = getUserInfo()?.id
+const ms = useMultiSession()
+const { ready, activeConversationId, conversationList } = ms
+const cacheOwner = ms.cacheOwner
 const cacheToken = getToken()
-const restored = readChatCache(cacheOwner)
-const messages = ref(restored.messages)
-const question = ref(restored.draft)
-const sending = ref(false)
+const messages = ms.messages
+const question = ms.question
+const sending = ms.sending
+const activeRoundId = computed(() => ms.getActiveRoundId(activeConversationId.value))
+const sendingMap = computed(() => {
+  const map = {}
+  for (const id of Object.keys(ms.sessionStore)) {
+    if (ms.sessionStore[id]?.sending) map[id] = true
+  }
+  return map
+})
+const syncFailedMap = computed(() => {
+  const map = {}
+  for (const id of Object.keys(ms.patchSyncFailed)) {
+    if (ms.patchSyncFailed[id]) map[id] = true
+  }
+  return map
+})
 const scrollRef = ref()
 const contentRef = ref()
 const followBottom = ref(true)
@@ -232,51 +275,34 @@ const exampleQuestions = [
   '跑鞋脱胶',
   '轻云运动跑鞋的差评有点多，帮我看看并处理'
 ]
-let seq = Math.max(0, ...messages.value.map(r => r.id))
-let activeId = 0
-let activeRun = null
 let disposed = false
 let resizeObserver = null
 let cacheTimer = null
-let cacheWarningShown = false
 let accountReloading = false
-const sameAccount = () => getUserInfo()?.id === cacheOwner && getToken() === cacheToken
+const sameAccount = () => ms.sameAccount()
 function persistChat() {
-  clearTimeout(cacheTimer)
-  if (!sameAccount()) return
-  const saved = writeChatCache(cacheOwner, messages.value, question.value)
-  if (!saved && !cacheWarningShown) {
-    cacheWarningShown = true
-    ElMessage.warning('对话缓存未能保存，离开或刷新后可能无法恢复')
-  }
+  ms.onSessionDataChange()
 }
-// 合并逐token的写入，离页和刷新前再同步保存最后一份状态。
-watch([messages, question], () => {
-  if (disposed) return
+watch([messages, question, activeConversationId], () => {
+  if (disposed || !ms.ready.value) return
   clearTimeout(cacheTimer)
   cacheTimer = setTimeout(persistChat, 300)
 }, { deep: true })
-async function reconcileRestoredRounds() {
-  for (const round of [...messages.value]) {
-    if (!validRunId(round.runId)) continue
-    try {
-      const data = await getRun(round.runId)
-      if (disposed || !sameAccount() || !messages.value.includes(round)) return
-      round.feedback = data.feedback || null
-      // 缓存不能恢复执行权限；只展示后端核对归属和检查点后返回的入口。
-      round.confirmation = data.pending_confirmation || null
-      if (round.cacheHadConfirmation && !round.confirmation) {
-        round.actionMessage = data.status === 'cancelled' ? '原计划已取消' :
-          data.status === 'success' ? '原计划已处理' : '原计划检查点已不可用，请在运行历史核对'
-      }
-    } catch {
-      if (disposed || !sameAccount() || !messages.value.includes(round)) return
-      round.confirmation = null
-      if (round.cacheHadConfirmation) round.actionMessage = '暂时无法核对原计划，请在运行历史查看'
+async function runReconcileFor(conversationId) {
+  if (!conversationId) return
+  await reconcileConversationRounds(conversationId, {
+    sessionStore: ms.sessionStore,
+    sameAccount,
+    isDisposed: () => disposed,
+    onChanged: (cid) => {
+      ms.syncToL1(cid)
+      ms.flushPatchL2(cid, { retries: 1 }).catch(() => {})
     }
-    delete round.cacheHadConfirmation
-    round.restoring = false
-  }
+  })
+}
+
+async function handleSelectConversation(targetId) {
+  await ms.switchConversation(targetId, { afterBind: runReconcileFor })
 }
 function handleAccountStorage(event) {
   if (accountReloading) return
@@ -284,9 +310,7 @@ function handleAccountStorage(event) {
     accountReloading = true
     // 另一标签页切换身份时立即清空旧账号画面，并停止旧请求。
     stopGeneration()
-    clearChatCaches()
-    messages.value = []
-    question.value = ''
+    ms.clearChatCaches()
     window.location.reload()
   }
 }
@@ -325,13 +349,6 @@ function jumpToLatest() {
   followBottom.value = true
   scrollToBottom(true)
 }
-const startNewConversation = () => {
-  if (sending.value) return
-  messages.value = []
-  question.value = ''
-  processRefs.clear()
-  followBottom.value = true
-}
 const clearInput = () => { question.value = '' }
 function buildHistory(endIndex) {
   return messages.value.slice(0, endIndex)
@@ -344,90 +361,148 @@ function buildHistory(endIndex) {
     .filter(turn => turn.content).slice(-6)
     .map(turn => ({ role: turn.role, content: turn.content.slice(0, 500) }))
 }
-function isCurrent(run) { return !disposed && activeRun === run }
-function finishRun(run) {
-  // 停止后可立即再提问；旧请求的finally不能关闭新请求的加载态或计时。
-  if (!isCurrent(run)) return
-  run.round.done = true
-  run.round.elapsed = (Date.now() - run.startedAt) / 1000
+function normalizePlan(plan) {
+  if (!plan || typeof plan !== 'object') return null
+  return {
+    ...plan,
+    pending_actions: Array.isArray(plan.pending_actions) ? plan.pending_actions : []
+  }
+}
+function planActions(plan) {
+  return normalizePlan(plan)?.pending_actions || []
+}
+function resolveRound(run) {
+  return ms.findRound(run.conversationId, run.round.id) || run.round
+}
+function isViewing(conversationId) {
+  return activeConversationId.value === conversationId
+}
+function touchSession(conversationId) {
+  ms.onConversationDataChange(conversationId)
+}
+async function finishRun(run) {
+  const r = resolveRound(run)
+  if (r && !r.done) r.done = true
+  if (r) r.elapsed = (Date.now() - run.startedAt) / 1000
   clearInterval(run.timer)
-  activeRun = null
-  sending.value = false
-  scrollToBottom()
+  const stillActive = ms.getActiveRun(run.conversationId) === run
+  const ownsRound = ms.getActiveRoundId(run.conversationId) === run.round.id
+  if (stillActive) ms.setActiveRun(run.conversationId, null)
+  if (stillActive || ownsRound) {
+    ms.setSending(run.conversationId, false)
+    try {
+      await ms.flushPatchL2(run.conversationId, { retries: 2 })
+    } catch { /* 失败由重试队列处理 */ }
+  }
+  if (isViewing(run.conversationId)) scrollToBottom()
 }
 function stopGeneration() {
-  const run = activeRun
+  const cid = activeConversationId.value
+  const run = ms.getActiveRun(cid)
   if (!run) return
   run.round.stopped = true
   run.round.completed = false
   finishRun(run)
-  // 仅终止接收流，不调用动作确认/取消接口，也不承诺撤销服务端已执行的操作。
   run.request.abort()
 }
 function startQuestion(value, history, clearDraft = true) {
-  if (sending.value || disposed) return
+  const conversationId = activeConversationId.value
+  if (!conversationId || disposed || !ms.ready.value) return
+  ms.ensureL0(conversationId)
+  if (ms.isConversationSending(conversationId)) {
+    ElMessage.warning('当前会话正在生成，请稍候或切换会话')
+    return
+  }
   value = value.trim()
   if (!value) { ElMessage.warning('请先输入问题'); return }
   const round = reactive({
-    id: ++seq, question: value, steps: [], answer: '',
+    id: ms.nextRoundId(conversationId), question: value, steps: [], answer: '',
     requestHistory: history.map(turn => ({ ...turn })),
     confirmation: null, confirming: false, actionMessage: '', plan: null,
     result: null, error: '', done: false, completed: false, stopped: false,
     answerFailedWithPlan: false,
     runId: null, feedback: null, feedbackSaving: false, feedbackTarget: null, feedbackError: '',
-    elapsed: 0, collapsed: false, followProcess: true
+    elapsed: 0, collapsed: false, followProcess: true,
+    runStatus: null
   })
-  messages.value.push(round)
+  ms.ensureL0(conversationId).messages.push(round)
   if (clearDraft) question.value = ''
-  activeId = round.id
-  const run = { round, startedAt: Date.now(), timer: null, request: null }
-  activeRun = run
-  sending.value = true
+  ms.setActiveRoundId(conversationId, round.id)
+  const run = { round, conversationId, startedAt: Date.now(), timer: null, request: null }
+  ms.setActiveRun(conversationId, run)
+  ms.setSending(conversationId, true)
   followBottom.value = true
   scrollToBottom(true)
-  run.timer = setInterval(() => {
-    if (isCurrent(run)) round.elapsed = (Date.now() - run.startedAt) / 1000
-  }, 100)
+  const tickElapsed = () => {
+    const r = resolveRound(run)
+    if (!r) return
+    if (r.done) {
+      clearInterval(run.timer)
+      return
+    }
+    r.elapsed = (Date.now() - run.startedAt) / 1000
+  }
+  tickElapsed()
+  run.timer = setInterval(tickElapsed, 100)
   run.request = chatStream(value, {
+    conversationId,
     history: round.requestHistory,
     onStatus: (message, payload) => {
-      if (!isCurrent(run)) return
-      round.steps.push(parseStep(message, payload))
-      scrollProcess(round)
-      scrollToBottom()
-    },
-    onToken: content => {
-      if (!isCurrent(run)) return
-      round.answer += content
-      scrollToBottom()
-    },
-    onError: (message, payload) => {
-      if (!isCurrent(run)) return
-      round.error = message || '分析失败，请稍后重试'
-      // 出错后已有部分回答的运行也可能可评价，编号仍只取本轮终止事件。
-      round.runId = validRunId(payload?.run_id)
-      // 恢复原运行的待确认计划，不把回答失败变成重新分析；保留已收到的部分回答。
-      if (round.runId && payload?.confirmation && payload.confirmation.thread_id === payload.thread_id) {
-        round.result = payload.result || null
-        round.plan = payload.plan || null
-        round.confirmation = payload.confirmation
-        round.actionMessage = payload.action_message || '原计划等待确认，尚未执行'
-        round.answerFailedWithPlan = true
+      const r = resolveRound(run)
+      const metaId = validRunId(payload?.run_id)
+      if (metaId) r.runId = metaId
+      if (payload?.node === 'run_meta') {
+        r.elapsed = (Date.now() - run.startedAt) / 1000
+        touchSession(run.conversationId)
+        return
+      }
+      r.steps.push(parseStep(message, payload))
+      r.elapsed = (Date.now() - run.startedAt) / 1000
+      touchSession(run.conversationId)
+      if (isViewing(run.conversationId)) {
+        scrollProcess(r)
+        scrollToBottom()
       }
     },
+    onToken: content => {
+      const r = resolveRound(run)
+      r.answer += content
+      touchSession(run.conversationId)
+      if (isViewing(run.conversationId)) scrollToBottom()
+    },
+    onError: (message, payload) => {
+      const r = resolveRound(run)
+      r.error = message || '分析失败，请稍后重试'
+      r.done = true
+      r.completed = false
+      r.elapsed = (Date.now() - run.startedAt) / 1000
+      clearInterval(run.timer)
+      // 出错后已有部分回答的运行也可能可评价，编号仍只取本轮终止事件。
+      r.runId = validRunId(payload?.run_id)
+      // 恢复原运行的待确认计划，不把回答失败变成重新分析；保留已收到的部分回答。
+      if (r.runId && payload?.confirmation && payload.confirmation.thread_id === payload.thread_id) {
+        r.result = payload.result || null
+        r.plan = normalizePlan(payload.plan)
+        r.confirmation = payload.confirmation
+        r.actionMessage = payload.action_message || '原计划等待确认，尚未执行'
+        r.answerFailedWithPlan = true
+      }
+      touchSession(run.conversationId)
+    },
     onDone: payload => {
-      if (!isCurrent(run)) return
+      const r = resolveRound(run)
       // 每个回答只关联自己的运行编号，不使用“最近一次运行”或其他轮次的编号。
-      round.runId = validRunId(payload?.run_id)
-      round.result = payload?.result || null
-      round.plan = payload?.plan || null
-      round.confirmation = payload?.confirmation || null
-      round.actionMessage = payload?.action_message || ''
+      r.runId = validRunId(payload?.run_id)
+      r.result = payload?.result || null
+      r.plan = normalizePlan(payload?.plan)
+      r.confirmation = payload?.confirmation || null
+      r.actionMessage = payload?.action_message || ''
       // 入口引导不是业务结果，不能把引导文字当成后续商品指代的上下文。
-      round.completed = !payload?.query_failed && !payload?.handled_at_entry
-      if (payload?.query_failed) round.error = '数据库查询失败，请稍后重试'
-      round.done = true
-      scrollToBottom()
+      r.completed = !payload?.query_failed && !payload?.handled_at_entry
+      if (payload?.query_failed) r.error = '数据库查询失败，请稍后重试'
+      r.done = true
+      touchSession(run.conversationId)
+      if (isViewing(run.conversationId)) scrollToBottom()
     },
     onFinish: () => finishRun(run)
   })
@@ -436,23 +511,22 @@ function startQuestion(value, history, clearDraft = true) {
 const handleSend = () => startQuestion(question.value, buildHistory(messages.value.length))
 const sendExample = value => startQuestion(value, buildHistory(messages.value.length))
 function retryRound(round) {
-  if (sending.value || !round.error || round.answerFailedWithPlan) return
+  if (ms.isConversationSending(activeConversationId.value) || !shouldOfferRetry(round)) return
   // 原失败轮次保留供核对；新轮次使用原问题和发送前保存的上下文，不夹入失败片段或后来对话。
   startQuestion(round.question, round.requestHistory, false)
 }
-onMounted(() => {
-  window.addEventListener('pagehide', persistChat)
+const onPageHide = () => ms.persistPagehide()
+onMounted(async () => {
+  await ms.initialize()
+  window.addEventListener('pagehide', onPageHide)
   window.addEventListener('storage', handleAccountStorage)
-  reconcileRestoredRounds()
+  await runReconcileFor(activeConversationId.value)
   scrollToBottom(true)
   resizeObserver = new ResizeObserver(() => scrollToBottom())
   if (contentRef.value) resizeObserver.observe(contentRef.value)
   if (scrollRef.value) resizeObserver.observe(scrollRef.value)
 })
 
-function validRunId(value) {
-  return Number.isSafeInteger(value) && value > 0 ? value : null
-}
 function canFeedback(round) {
   return round.done && !round.stopped && !round.restoring && !!round.answer.trim() && validRunId(round.runId) !== null
 }
@@ -486,7 +560,17 @@ async function handleConfirm(round, approved) {
     // 计划处理后仍保留回答失败事实，但不再提示等待确认或提供重新规划的重试入口。
     if (round.answerFailedWithPlan) round.error = `回答生成失败；${result.status_message}`
   } catch (err) {
-    ElMessage.error(err.message || '确认失败')
+    const msg = err.message || '确认失败'
+    if (/没有待确认|检查点已失效/.test(msg)) {
+      round.confirmation = null
+      round.actionMessage = msg
+      const cid = activeConversationId.value
+      if (cid) {
+        ms.onConversationDataChange(cid)
+        ms.flushPatchL2(cid, { retries: 1 }).catch(() => {})
+      }
+    }
+    ElMessage.error(msg)
   } finally {
     round.confirming = false
   }
@@ -509,21 +593,14 @@ const copyAnswer = async (text) => {
 }
 
 onUnmounted(() => {
-  const leavingRun = activeRun
-  if (leavingRun) {
-    leavingRun.round.stopped = true
-    leavingRun.round.completed = false
-    leavingRun.round.done = true
-    leavingRun.round.elapsed = (Date.now() - leavingRun.startedAt) / 1000
+  for (const cid of Object.keys(ms.sessionStore)) {
+    const run = ms.getActiveRun(cid)
+    if (run) clearInterval(run.timer)
   }
-  persistChat()
-  window.removeEventListener('pagehide', persistChat)
+  ms.persistPagehide()
+  window.removeEventListener('pagehide', onPageHide)
   window.removeEventListener('storage', handleAccountStorage)
   disposed = true
-  const run = activeRun
-  activeRun = null
-  clearInterval(run?.timer)
-  run?.request.abort()
   resizeObserver?.disconnect()
   processRefs.clear()
 })
@@ -531,6 +608,9 @@ onUnmounted(() => {
 
 <style scoped>
 .chat-page { display: flex; flex-direction: column; gap: var(--app-space-gap); height: calc(100dvh - 92px); min-height: 0; }
+.chat-loading { padding: 24px; text-align: center; color: var(--app-text-secondary); }
+.chat-layout { display: flex; flex: 1; min-height: 0; gap: 0; border: 1px solid var(--app-border); border-radius: var(--app-radius-sm); overflow: hidden; background: #fff; }
+.chat-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: var(--app-space-gap); padding: var(--app-space-gap); }
 .chat-main { flex: 1; min-height: 0; min-width: 0; padding: 0; display: flex; overflow: hidden; position: relative; }
 .chat-scroll { flex: 1; min-width: 0; min-height: 0; overflow-y: auto; padding: var(--app-space-card); }
 .chat-content { display: flex; flex-direction: column; gap: 12px; min-width: 0; }

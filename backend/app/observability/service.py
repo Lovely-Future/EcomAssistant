@@ -12,9 +12,15 @@ def as_dict(row):
     return {c.name: getattr(row, c.name) for c in row.__table__.columns}
 
 
-def create_run(thread_id: str, question: str, user_id: int) -> int:
+def create_run(thread_id: str, question: str, user_id: int, conversation_id: str | None = None) -> int:
     with SessionLocal() as db:
-        row = AgentRun(thread_id=thread_id, question=question[:1000], user_id=user_id, status="running")
+        row = AgentRun(
+            thread_id=thread_id,
+            question=question[:1000],
+            user_id=user_id,
+            conversation_id=conversation_id,
+            status="running",
+        )
         db.add(row)
         db.commit()
         return row.id
