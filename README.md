@@ -13,11 +13,20 @@ Python、FastAPI、SQLAlchemy、MySQL、LangGraph、Chroma、MCP、JWT、SSE、V
 
 **核心逻辑：**
 
+v1.0.0版本：
 - 实现自然语言查询链路，通过业务表结构提示、sqlglot 查询树校验、表与函数白名单及只读连接控制 SQL 执行；仅对规定的数据库执行错误进行一次修复重试；
 - 为商品与评价建立向量索引，将语义候选回查 MySQL 记录，按商品范围、相关性和评价编号过滤、去重并保留来源，供回答与动作规划复用；
 - 使用 LangGraph 组织查询分析和报告决策，按规则规划报告、预警与待复核动作；高风险计划暂停等待本人确认，恢复原检查点后执行同组业务事务；
 - 使用 MCP 封装 MySQL、向量库、历史摘要三个查询工具，通过 stdio 子进程调用；处理工具错误、调用超时与进程清理；
 - 通过 SSE 展示查询阶段与回答片段，将最终执行 SQL、回答摘要和步骤耗时关联到同一运行；接入晒图描述作为评价检索线索，并核验图片来源是否变化。
+
+v1.0.1版本：
+- 多会话数据分析对话：
+  实现 L0 内存 / L1 sessionStorage / L2 服务端快照 三层会话数据存储；会话 CRUD、并行 SSE、切换落盘；LangGraph SQLite 检查点支撑人工确认续跑；多会话靠 `conversation_id` + 快照 版本化；
+- 弱网/断流恢复：
+  SSE 早期下发 `run_id` / `thread_id`、刷新与切会话 reconcile、按会话维护 PATCH 失败重试队列、侧栏「未同步」角标；每问独立 `thread_id`，恢复的是可展示终态 + 运行记录对齐，不是 SSE 断点续播；中断/失败轮提供「重新提问」（新 `thread_id`）；
+- 对话性能优化：
+  LangGraph 在生成报告前，生成流式回答；工具链进程内调用MCP方式改为直调（MCP 冷启动通过配置保留） ；分阶段耗时日志支撑优化验收；
 
 
 **整体架构：**
@@ -34,6 +43,10 @@ Python、FastAPI、SQLAlchemy、MySQL、LangGraph、Chroma、MCP、JWT、SSE、V
 
 
 **智能助手：**
+
+v1.0.1版本：
+<img width="2552" height="1308" alt="多会话1" src="https://github.com/user-attachments/assets/cad19f3e-d6d4-4da1-a0f1-5e49e9683a2a" />
+v1.0.0版本：
 <img width="2552" height="1308" alt="对话1" src="https://github.com/user-attachments/assets/bb6c26c1-020e-478d-8a3c-89cab8e2dd24" />
 <img width="2552" height="1308" alt="对话2" src="https://github.com/user-attachments/assets/cb49185a-acd6-49df-9cb5-96fb963f57f1" />
 <img width="2552" height="1308" alt="对话3" src="https://github.com/user-attachments/assets/ae08316c-eaa6-428d-ba66-a7a9ab62f4da" />
